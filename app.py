@@ -603,7 +603,7 @@ def ui_mobile() -> str:
     .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
     .pill { background: #152232; border: 1px solid #28405c; color: #9fd0ff; border-radius: 999px; padding: 4px 10px; font-size: 12px; }
     .bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-    select, button { min-height: 44px; padding: 10px 12px; border-radius: 10px; border: 1px solid #2b3a4a; background: #131c27; color: #fff; font-size: 14px; }
+    select, button { min-height: 44px; padding: 10px 12px; border-radius: 10px; border: 1px solid #2b3a4a; background: #131c27; color: #fff; font-size: 14px; touch-action: manipulation; }
     button { background: #16a34a; border: none; font-weight: 700; cursor: pointer; }
     button.sec { background: #1e293b; border: 1px solid #334155; }
     .tabs { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 12px; padding-bottom: 4px; }
@@ -616,9 +616,10 @@ def ui_mobile() -> str:
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { padding: 7px 6px; border-bottom: 1px solid #202d3d; text-align: left; }
     .hidden { display: none; }
-    .btn-pick { min-height: 36px; padding: 6px 10px; font-size: 12px; background: #1d4ed8; }
+    .btn-pick { min-height: 38px; padding: 6px 12px; font-size: 12px; background: #1d4ed8; flex-shrink: 0; }
     .btn-pick.selected { background: #16a34a; }
     .cart-box { background: #101b29; border: 1px solid #2d4c73; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+    .status-msg { font-size: 12px; color: #86efac; min-height: 18px; margin-bottom: 8px; }
   </style>
 </head>
 <body>
@@ -626,6 +627,7 @@ def ui_mobile() -> str:
     <strong id="topo">Rodada Belem</strong>
     <span class="pill" id="meta">sync...</span>
   </div>
+  <div class="status-msg" id="statusMsg">Pronto.</div>
 
   <div class="bar">
     <select id="ligaFiltro"><option value="TODAS">Liga: Todas</option></select>
@@ -642,7 +644,7 @@ def ui_mobile() -> str:
     <button id="btnAtualizarLigas" class="sec" type="button">Atualizar Ligas</button>
   </div>
 
-  <div class="tabs">
+  <div class="tabs" id="tabsBar">
     <button class="tab active" data-tab="sec-picks" type="button">Palpites &amp; Escolha</button>
     <button class="tab" data-tab="sec-jogos" type="button">Ativos</button>
     <button class="tab" data-tab="sec-ligas" type="button">Classificacao Geral</button>
@@ -675,199 +677,250 @@ def ui_mobile() -> str:
   <section id="sec-encerrados" class="hidden"></section>
 
   <script>
-    const escolhidos = new Map();
-    const palpitesPorId = new Map();
-    let ultimoPainel = null;
+    (function () {
+      const escolhidos = new Map();
+      const palpitesPorId = new Map();
+      let ultimoPainel = null;
 
-    const tabs = document.querySelectorAll(".tab");
-    tabs.forEach(t => t.addEventListener("click", () => {
-      tabs.forEach(x => x.classList.remove("active"));
-      t.classList.add("active");
-      document.querySelectorAll("section").forEach(s => s.classList.add("hidden"));
-      const alvo = document.getElementById(t.dataset.tab);
-      if (alvo) alvo.classList.remove("hidden");
-    }));
-
-    function esc(v) {
-      return String(v ?? "").replace(/[&<>"']/g, m => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[m]));
-    }
-
-    function togglePickById(id) {
-      const item = palpitesPorId.get(id);
-      if (!item) return;
-      if (escolhidos.has(id)) {
-        escolhidos.delete(id);
-      } else {
-        escolhidos.set(id, item);
+      function setStatus(txt, isErr) {
+        const el = document.getElementById("statusMsg");
+        if (!el) return;
+        el.textContent = txt;
+        el.style.color = isErr ? "#fca5a5" : "#86efac";
       }
-      renderCart();
-      if (ultimoPainel) renderPicks(ultimoPainel);
-    }
 
-    function renderCart() {
-      const arr = Array.from(escolhidos.values());
-      document.getElementById("cartCount").textContent = arr.length;
-      const mult = arr.reduce((acc, x) => acc * (Number(x.odd) || 1), 1);
-      document.getElementById("cartResumo").textContent = `Odd multipla estimada: ${mult.toFixed(2)}`;
-      document.getElementById("cartLista").innerHTML = arr.map(x =>
-        `<div class="muted">• <b>${esc(x.titulo)}</b> - ${esc(x.mercado)} (Odd ${Number(x.odd).toFixed(2)} | +EV ${esc(x.ev)}%)</div>`
-      ).join("") || `<div class="muted">Toque em "Escolher" nos palpites abaixo para montar sua lista.</div>`;
-    }
+      window.addEventListener("error", function (e) {
+        setStatus("JS: " + (e.message || "erro"), true);
+      });
 
-    function renderPicks(d) {
-      palpitesPorId.clear();
-
-      const p1tHtml = (d.palpites_1t || []).map(p => {
-        palpitesPorId.set(p.id, {
-          id: p.id, titulo: p.jogo, mercado: p.mercado, odd: p.odd, ev: p.ev
+      function esc(v) {
+        return String(v == null ? "" : v).replace(/[&<>"']/g, function (m) {
+          return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m];
         });
-        const sel = escolhidos.has(p.id);
-        return `<div class="card ${sel ? "picked" : ""}">
-          <div class="row">
-            <div><b>${esc(p.jogo)}</b> <span class="muted">(${esc(p.liga)})</span><br>${esc(p.mercado)} • Proj <b>${esc(p.proj)}</b> (${esc(p.prob_pct)}%) • Odd <b>${esc(p.odd)}</b> • +EV <b>${esc(p.ev)}%</b></div>
-            <button class="btn-pick ${sel ? "selected" : ""}" type="button" data-pick-id="${esc(p.id)}">${sel ? "Escolhido" : "Escolher"}</button>
-          </div>
-        </div>`;
-      }).join("");
-      document.getElementById("p1t").innerHTML = p1tHtml || `<div class="muted">Sem palpites de 1o tempo no corte atual.</div>`;
-
-      const propsHtml = (d.props_jogadores || []).map(p => {
-        palpitesPorId.set(p.id, {
-          id: p.id, titulo: `${p.jogador} (${p.time})`, mercado: p.mercado, odd: p.odd, ev: p.ev
-        });
-        const sel = escolhidos.has(p.id);
-        return `<div class="card ${sel ? "picked" : ""}">
-          <div class="row">
-            <div><b>${esc(p.jogador)}</b> (${esc(p.time)}) - ${esc(p.mercado)}<br><span class="muted">${esc(p.jogo)} • Odd ${esc(p.odd)} • +EV ${esc(p.ev)}% • Escalacao confirmada</span></div>
-            <button class="btn-pick ${sel ? "selected" : ""}" type="button" data-pick-id="${esc(p.id)}">${sel ? "Escolhido" : "Escolher"}</button>
-          </div>
-        </div>`;
-      }).join("");
-      document.getElementById("props").innerHTML = propsHtml || `<div class="muted">Nenhum prop aprovado no portao atual.</div>`;
-    }
-
-    document.getElementById("sec-picks").addEventListener("click", (ev) => {
-      const btn = ev.target.closest("button[data-pick-id]");
-      if (!btn) return;
-      togglePickById(btn.getAttribute("data-pick-id"));
-    });
-
-    function syncLeaguesSelect(ligas, ativa) {
-      const sel = document.getElementById("ligaFiltro");
-      const opts = ['<option value="TODAS">Liga: Todas</option>'].concat(
-        (ligas || []).map(l => `<option value="${esc(l)}" ${l === ativa ? "selected" : ""}>${esc(l)}</option>`)
-      );
-      sel.innerHTML = opts.join("");
-    }
-
-    async function carregar(force = false) {
-      const ev = document.getElementById("minEv").value;
-      const conf = document.getElementById("conf").value;
-      const liga = encodeURIComponent(document.getElementById("ligaFiltro").value || "TODAS");
-      try {
-        const res = await fetch(`/api/painel?min_ev=${ev}&so_confirmados=${conf}&liga=${liga}&force=${force}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const d = await res.json();
-        ultimoPainel = d;
-
-        syncLeaguesSelect(d.ligas, d.liga_ativa);
-        document.getElementById("topo").textContent = `Belem ${d.data_belem} • Ativos ${(d.ativos || []).length}`;
-        document.getElementById("meta").textContent = `${d.fonte} • ${d.atualizado_em}`;
-
-        renderPicks(d);
-        renderCart();
-
-        document.getElementById("sec-jogos").innerHTML = (d.ativos || []).map(g =>
-          `<div class="card"><b>${esc(g.home)} ${esc(g.score)} ${esc(g.away)}</b> <span class="muted">[${esc(g.status)}]</span><br><span class="muted">${esc(g.league)} • ${esc(g.kickoff)} • 1oT Gols ${esc(g.goals_1h_proj)} / Esc ${esc(g.corners_1h_proj)}</span></div>`
-        ).join("") || `<div class="muted">Nenhum jogo ativo/futuro.</div>`;
-
-        const porLiga = {};
-        (d.standings || []).forEach(s => {
-          if (!porLiga[s.league]) porLiga[s.league] = [];
-          porLiga[s.league].push(s);
-        });
-        const ligasKeys = Object.keys(porLiga);
-        document.getElementById("sec-ligas").innerHTML = ligasKeys.map(nomeLiga => {
-          const linhas = porLiga[nomeLiga].sort((a, b) => (a.pos || 999) - (b.pos || 999));
-          return `<div class="card">
-            <div class="row" style="margin-bottom:8px;"><strong>${esc(nomeLiga)}</strong><span class="muted">${linhas.length} times</span></div>
-            <table><thead><tr><th>#</th><th>Time</th><th>J</th><th>V</th><th>E</th><th>D</th><th>SG</th><th>Pts</th></tr></thead><tbody>` +
-            linhas.map(s => `<tr><td>${esc(s.pos)}</td><td><b>${esc(s.team)}</b></td><td>${esc(s.j)}</td><td>${esc(s.v)}</td><td>${esc(s.e)}</td><td>${esc(s.d)}</td><td>${esc(s.sg)}</td><td><b>${esc(s.pts)}</b></td></tr>`).join("") +
-            `</tbody></table>
-          </div>`;
-        }).join("") || `<div class="muted">Sem classificacao disponivel.</div>`;
-
-        document.getElementById("sec-jogadores").innerHTML = `<div class="card"><table><thead><tr><th>Jogador</th><th>Chutes</th><th>No Gol</th><th>Gols</th><th>Nota</th></tr></thead><tbody>` +
-          (d.players || []).map(p => `<tr><td><b>${esc(p.player)}</b><br><span class="muted">${esc(p.team)}</span></td><td>${esc(p.chutes)}</td><td>${esc(p.no_gol)}</td><td>${esc(p.gols)}</td><td>${esc(p.desempenho)}</td></tr>`).join("") +
-          `</tbody></table></div>`;
-
-        document.getElementById("sec-encerrados").innerHTML = (d.encerrados || []).map(g =>
-          `<div class="card"><b>${esc(g.home)} ${esc(g.score)} ${esc(g.away)}</b> <span class="muted">[${esc(g.status)}]</span><br><span class="muted">${esc(g.league)} • ${esc(g.kickoff)}</span></div>`
-        ).join("") || `<div class="muted">Nenhum jogo encerrado registrado.</div>`;
-      } catch (err) {
-        document.getElementById("meta").textContent = `erro: ${err.message}`;
       }
-    }
 
-    async function atualizarLigas() {
-      const btn = document.getElementById("btnAtualizarLigas");
-      btn.textContent = "Atualizando...";
-      try {
-        const r = await fetch("/api/ligas/atualizar");
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        await carregar(true);
-      } catch (err) {
-        document.getElementById("meta").textContent = `erro ligas: ${err.message}`;
-      } finally {
-        btn.textContent = "Atualizar Ligas";
+      function renderCart() {
+        const arr = Array.from(escolhidos.values());
+        document.getElementById("cartCount").textContent = String(arr.length);
+        const mult = arr.reduce(function (acc, x) { return acc * (Number(x.odd) || 1); }, 1);
+        document.getElementById("cartResumo").textContent = "Odd multipla estimada: " + mult.toFixed(2);
+        document.getElementById("cartLista").innerHTML = arr.length
+          ? arr.map(function (x) {
+              return '<div class="muted">• <b>' + esc(x.titulo) + "</b> - " + esc(x.mercado) +
+                " (Odd " + Number(x.odd).toFixed(2) + " | +EV " + esc(x.ev) + "%)</div>";
+            }).join("")
+          : '<div class="muted">Toque em "Escolher" nos palpites abaixo para montar sua lista.</div>';
       }
-    }
 
-    async function copiarTexto(texto) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
+      function renderPicks(d) {
+        palpitesPorId.clear();
+
+        const p1t = d.palpites_1t || [];
+        document.getElementById("p1t").innerHTML = p1t.length
+          ? p1t.map(function (p) {
+              palpitesPorId.set(p.id, { id: p.id, titulo: p.jogo, mercado: p.mercado, odd: p.odd, ev: p.ev });
+              const sel = escolhidos.has(p.id);
+              return '<div class="card ' + (sel ? "picked" : "") + '"><div class="row">' +
+                "<div><b>" + esc(p.jogo) + '</b> <span class="muted">(' + esc(p.liga) + ")</span><br>" +
+                esc(p.mercado) + " • Proj <b>" + esc(p.proj) + "</b> (" + esc(p.prob_pct) + "%) • Odd <b>" +
+                esc(p.odd) + "</b> • +EV <b>" + esc(p.ev) + "%</b></div>" +
+                '<button class="btn-pick ' + (sel ? "selected" : "") + '" type="button" data-pick-id="' + esc(p.id) + '">' +
+                (sel ? "Escolhido" : "Escolher") + "</button></div></div>";
+            }).join("")
+          : '<div class="muted">Sem palpites de 1o tempo no corte atual.</div>';
+
+        const props = d.props_jogadores || [];
+        document.getElementById("props").innerHTML = props.length
+          ? props.map(function (p) {
+              palpitesPorId.set(p.id, {
+                id: p.id,
+                titulo: p.jogador + " (" + p.time + ")",
+                mercado: p.mercado,
+                odd: p.odd,
+                ev: p.ev
+              });
+              const sel = escolhidos.has(p.id);
+              return '<div class="card ' + (sel ? "picked" : "") + '"><div class="row">' +
+                "<div><b>" + esc(p.jogador) + "</b> (" + esc(p.time) + ") - " + esc(p.mercado) + '<br>' +
+                '<span class="muted">' + esc(p.jogo) + " • Odd " + esc(p.odd) + " • +EV " + esc(p.ev) + "% • Escalacao confirmada</span></div>" +
+                '<button class="btn-pick ' + (sel ? "selected" : "") + '" type="button" data-pick-id="' + esc(p.id) + '">' +
+                (sel ? "Escolhido" : "Escolher") + "</button></div></div>";
+            }).join("")
+          : '<div class="muted">Nenhum prop aprovado no portao atual.</div>';
+      }
+
+      function syncLeaguesSelect(ligas, ativa) {
+        const sel = document.getElementById("ligaFiltro");
+        const opts = ['<option value="TODAS">Liga: Todas</option>'].concat(
+          (ligas || []).map(function (l) {
+            return '<option value="' + esc(l) + '"' + (l === ativa ? " selected" : "") + ">" + esc(l) + "</option>";
+          })
+        );
+        sel.innerHTML = opts.join("");
+      }
+
+      async function carregar(force) {
+        const ev = document.getElementById("minEv").value;
+        const conf = document.getElementById("conf").value;
+        const liga = encodeURIComponent(document.getElementById("ligaFiltro").value || "TODAS");
+        setStatus("Carregando painel...", false);
         try {
-          await navigator.clipboard.writeText(texto);
-          return true;
-        } catch (_) {}
+          const url = "/api/painel?min_ev=" + ev + "&so_confirmados=" + conf + "&liga=" + liga + "&force=" + Boolean(force);
+          const res = await fetch(url, { cache: "no-store" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          const d = await res.json();
+          ultimoPainel = d;
+
+          syncLeaguesSelect(d.ligas, d.liga_ativa);
+          document.getElementById("topo").textContent = "Belem " + d.data_belem + " • Ativos " + (d.ativos || []).length;
+          document.getElementById("meta").textContent = d.fonte + " • " + d.atualizado_em;
+
+          renderPicks(d);
+          renderCart();
+
+          document.getElementById("sec-jogos").innerHTML = (d.ativos || []).map(function (g) {
+            return '<div class="card"><b>' + esc(g.home) + " " + esc(g.score) + " " + esc(g.away) +
+              '</b> <span class="muted">[' + esc(g.status) + ']</span><br><span class="muted">' +
+              esc(g.league) + " • " + esc(g.kickoff) + "</span></div>";
+          }).join("") || '<div class="muted">Nenhum jogo ativo/futuro.</div>';
+
+          const porLiga = {};
+          (d.standings || []).forEach(function (s) {
+            if (!porLiga[s.league]) porLiga[s.league] = [];
+            porLiga[s.league].push(s);
+          });
+          const ligasKeys = Object.keys(porLiga);
+          document.getElementById("sec-ligas").innerHTML = ligasKeys.length
+            ? ligasKeys.map(function (nomeLiga) {
+                const linhas = porLiga[nomeLiga].slice().sort(function (a, b) { return (a.pos || 999) - (b.pos || 999); });
+                return '<div class="card"><div class="row" style="margin-bottom:8px;"><strong>' + esc(nomeLiga) +
+                  '</strong><span class="muted">' + linhas.length + " times</span></div>" +
+                  "<table><thead><tr><th>#</th><th>Time</th><th>J</th><th>V</th><th>E</th><th>D</th><th>SG</th><th>Pts</th></tr></thead><tbody>" +
+                  linhas.map(function (s) {
+                    return "<tr><td>" + esc(s.pos) + "</td><td><b>" + esc(s.team) + "</b></td><td>" +
+                      esc(s.j) + "</td><td>" + esc(s.v) + "</td><td>" + esc(s.e) + "</td><td>" +
+                      esc(s.d) + "</td><td>" + esc(s.sg) + "</td><td><b>" + esc(s.pts) + "</b></td></tr>";
+                  }).join("") + "</tbody></table></div>";
+              }).join("")
+            : '<div class="muted">Sem classificacao disponivel.</div>';
+
+          document.getElementById("sec-jogadores").innerHTML = '<div class="card"><table><thead><tr><th>Jogador</th><th>Chutes</th><th>No Gol</th><th>Gols</th><th>Nota</th></tr></thead><tbody>' +
+            (d.players || []).map(function (p) {
+              return "<tr><td><b>" + esc(p.player) + '</b><br><span class="muted">' + esc(p.team) + "</span></td><td>" +
+                esc(p.chutes) + "</td><td>" + esc(p.no_gol) + "</td><td>" + esc(p.gols) + "</td><td>" + esc(p.desempenho) + "</td></tr>";
+            }).join("") + "</tbody></table></div>";
+
+          document.getElementById("sec-encerrados").innerHTML = (d.encerrados || []).map(function (g) {
+            return '<div class="card"><b>' + esc(g.home) + " " + esc(g.score) + " " + esc(g.away) +
+              '</b> <span class="muted">[' + esc(g.status) + ']</span><br><span class="muted">' +
+              esc(g.league) + " • " + esc(g.kickoff) + "</span></div>";
+          }).join("") || '<div class="muted">Nenhum jogo encerrado registrado.</div>';
+
+          setStatus("Atualizado as " + d.atualizado_em + ".", false);
+        } catch (err) {
+          document.getElementById("meta").textContent = "erro";
+          setStatus("Falha ao carregar: " + err.message, true);
+        }
       }
-      const ta = document.createElement("textarea");
-      ta.value = texto;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      let ok = false;
-      try { ok = document.execCommand("copy"); } catch (_) {}
-      document.body.removeChild(ta);
-      return ok;
-    }
 
-    document.getElementById("btnCopiar").addEventListener("click", async () => {
-      const arr = Array.from(escolhidos.values());
-      if (!arr.length) return;
-      const texto = arr.map(x => `${x.titulo} - ${x.mercado} (Odd ${Number(x.odd).toFixed(2)}, +EV ${x.ev}%)`).join("\n");
-      const ok = await copiarTexto(texto);
-      const btn = document.getElementById("btnCopiar");
-      const prev = btn.textContent;
-      btn.textContent = ok ? "Copiado!" : "Falhou";
-      setTimeout(() => { btn.textContent = prev; }, 1400);
-    });
+      async function copiarTexto(texto) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(texto);
+            return true;
+          } catch (_) {}
+        }
+        const ta = document.createElement("textarea");
+        ta.value = texto;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch (_) {}
+        document.body.removeChild(ta);
+        return ok;
+      }
 
-    document.getElementById("btnLimpar").addEventListener("click", () => {
-      escolhidos.clear();
-      renderCart();
-      if (ultimoPainel) renderPicks(ultimoPainel);
-    });
+      document.addEventListener("DOMContentLoaded", function () {
+        document.getElementById("tabsBar").addEventListener("click", function (ev) {
+          const tab = ev.target.closest(".tab[data-tab]");
+          if (!tab) return;
+          document.querySelectorAll(".tab").forEach(function (x) { x.classList.remove("active"); });
+          tab.classList.add("active");
+          document.querySelectorAll("section").forEach(function (s) { s.classList.add("hidden"); });
+          const alvo = document.getElementById(tab.dataset.tab);
+          if (alvo) alvo.classList.remove("hidden");
+          setStatus("Aba: " + tab.textContent.trim(), false);
+        });
 
-    document.getElementById("btnAtualizar").addEventListener("click", () => carregar(true));
-    document.getElementById("btnAtualizarLigas").addEventListener("click", atualizarLigas);
-    document.getElementById("ligaFiltro").addEventListener("change", () => carregar(false));
-    document.getElementById("minEv").addEventListener("change", () => carregar(false));
-    document.getElementById("conf").addEventListener("change", () => carregar(false));
-    carregar(false);
-    setInterval(() => carregar(false), 60000);
+        document.getElementById("sec-picks").addEventListener("click", function (ev) {
+          const btn = ev.target.closest("button[data-pick-id]");
+          if (!btn) return;
+          const id = btn.getAttribute("data-pick-id");
+          const item = palpitesPorId.get(id);
+          if (!item) return;
+          if (escolhidos.has(id)) {
+            escolhidos.delete(id);
+            setStatus("Removido: " + item.titulo, false);
+          } else {
+            escolhidos.set(id, item);
+            setStatus("Adicionado: " + item.titulo, false);
+          }
+          renderCart();
+          if (ultimoPainel) renderPicks(ultimoPainel);
+        });
+
+        document.getElementById("btnAtualizar").addEventListener("click", function () {
+          carregar(true);
+        });
+
+        document.getElementById("btnAtualizarLigas").addEventListener("click", async function () {
+          const btn = document.getElementById("btnAtualizarLigas");
+          btn.disabled = true;
+          btn.textContent = "Atualizando...";
+          setStatus("Atualizando ligas no servidor...", false);
+          try {
+            const r = await fetch("/api/ligas/atualizar", { cache: "no-store" });
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            await carregar(true);
+          } catch (err) {
+            setStatus("Erro ao atualizar ligas: " + err.message, true);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Atualizar Ligas";
+          }
+        });
+
+        document.getElementById("btnLimpar").addEventListener("click", function () {
+          escolhidos.clear();
+          renderCart();
+          if (ultimoPainel) renderPicks(ultimoPainel);
+          setStatus("Selecao limpa.", false);
+        });
+
+        document.getElementById("btnCopiar").addEventListener("click", async function () {
+          const arr = Array.from(escolhidos.values());
+          if (!arr.length) {
+            setStatus("Escolha ao menos 1 palpite antes de copiar.", true);
+            return;
+          }
+          const txt = arr.map(function (x) {
+            return x.titulo + " - " + x.mercado + " (Odd " + Number(x.odd).toFixed(2) + ", +EV " + x.ev + "%)";
+          }).join("\n");
+          const ok = await copiarTexto(txt);
+          setStatus(ok ? "Palpites copiados!" : "Nao foi possivel copiar automaticamente.", !ok);
+        });
+
+        document.getElementById("ligaFiltro").addEventListener("change", function () { carregar(false); });
+        document.getElementById("minEv").addEventListener("change", function () { carregar(false); });
+        document.getElementById("conf").addEventListener("change", function () { carregar(false); });
+
+        carregar(false);
+        setInterval(function () { carregar(false); }, 60000);
+      });
+    })();
   </script>
 </body>
 </html>
