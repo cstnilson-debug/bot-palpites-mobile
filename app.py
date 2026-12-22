@@ -335,3 +335,4 @@ async def fetch_real_dataset(data_str: str) -> Tuple[List[Dict[str, Any]], List[
                                     }
                                 )
             except Exception:
+                pass
