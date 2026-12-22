@@ -590,7 +590,7 @@ async def painel(
 
 @app.get("/", response_class=HTMLResponse)
 def ui_mobile() -> str:
-    return """<!doctype html>
+    return r"""<!doctype html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
@@ -611,7 +611,7 @@ def ui_mobile() -> str:
     .tab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
     .card { background: #121a24; border: 1px solid #223041; border-radius: 12px; padding: 12px; margin-bottom: 10px; }
     .card.picked { border-color: #22c55e; background: #11231b; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
     .muted { color: #9fb0c2; font-size: 13px; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { padding: 7px 6px; border-bottom: 1px solid #202d3d; text-align: left; }
@@ -741,7 +741,7 @@ def ui_mobile() -> str:
               });
               const sel = escolhidos.has(p.id);
               return '<div class="card ' + (sel ? "picked" : "") + '"><div class="row">' +
-                "<div><b>" + esc(p.jogador) + "</b> (" + esc(p.time) + ") - " + esc(p.mercado) + '<br>' +
+                "<div><b>" + esc(p.jogador) + "</b> (" + esc(p.time) + ") - " + esc(p.mercado) + "<br>" +
                 '<span class="muted">' + esc(p.jogo) + " • Odd " + esc(p.odd) + " • +EV " + esc(p.ev) + "% • Escalacao confirmada</span></div>" +
                 '<button class="btn-pick ' + (sel ? "selected" : "") + '" type="button" data-pick-id="' + esc(p.id) + '">' +
                 (sel ? "Escolhido" : "Escolher") + "</button></div></div>";
