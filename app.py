@@ -3,7 +3,7 @@ import math
 import os
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -18,7 +18,6 @@ POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
 CACHE_TTL_SECONDS = max(25, min(POLL_SECONDS, 120))
 
 FINISHED_STATUSES = {"FT", "AET", "PEN", "PST", "CANC", "ABD", "AWD", "WO"}
-LIVE_STATUSES = {"1H", "HT", "2H", "ET", "BT", "P", "LIVE"}
 
 app = FastAPI(title="Bot Palpites Mobile API")
 app.add_middleware(
@@ -33,6 +32,7 @@ _CACHE: Dict[str, Any] = {
     "data_belem": "",
     "fixtures": [],
     "standings": [],
+    "leagues": [],
     "players": [],
     "source": "mock",
     "last_error": None,
@@ -45,7 +45,6 @@ def hoje_belem() -> str:
 
 
 def poisson_over(lam: float, threshold: float) -> float:
-    """Probabilidade de total > threshold usando Poisson."""
     if lam <= 0:
         return 0.0
     k_max = int(math.floor(threshold))
@@ -117,17 +116,58 @@ def mock_dataset(data_str: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, An
             "corners_1h_proj": 4.6,
             "odd_over_1h_goals_05": 1.55,
             "odd_over_1h_corners_45": 1.90,
-            "result_label": "ACERTO",
             "player_props": [],
         },
     ]
 
-    standings = [
-        {"league": "Premier League", "pos": 1, "team": "Arsenal", "j": 17, "v": 12, "e": 3, "d": 2, "sg": 21, "pts": 39, "forma": "VVDVE"},
-        {"league": "Premier League", "pos": 2, "team": "Chelsea", "j": 17, "v": 10, "e": 4, "d": 3, "sg": 14, "pts": 34, "forma": "EVVDE"},
-        {"league": "La Liga", "pos": 1, "team": "Real Madrid", "j": 17, "v": 13, "e": 2, "d": 2, "sg": 24, "pts": 41, "forma": "VVVEV"},
-        {"league": "La Liga", "pos": 2, "team": "Sevilla", "j": 17, "v": 8, "e": 4, "d": 5, "sg": 3, "pts": 28, "forma": "DEDVV"},
+    # Classificação completa de exemplo por liga (todos os times simulados)
+    pl_teams = [
+        ("Liverpool", 42), ("Arsenal", 39), ("Chelsea", 34), ("Manchester City", 33),
+        ("Nottingham Forest", 31), ("Newcastle", 29), ("Aston Villa", 28), ("Bournemouth", 28),
+        ("Fulham", 26), ("Brighton", 25), ("Brentford", 24), ("Tottenham", 23),
+        ("West Ham", 23), ("Crystal Palace", 17), ("Everton", 17), ("Manchester United", 22),
+        ("Ipswich", 12), ("Leicester", 14), ("Wolves", 12), ("Southampton", 6),
     ]
+    laliga_teams = [
+        ("Barcelona", 42), ("Real Madrid", 41), ("Atlético Madrid", 41), ("Athletic Club", 33),
+        ("Villarreal", 30), ("Mallorca", 27), ("Real Sociedad", 25), ("Girona", 25),
+        ("Betis", 24), ("Osasuna", 25), ("Celta Vigo", 24), ("Sevilla", 28),
+        ("Rayo Vallecano", 22), ("Leganés", 18), ("Getafe", 16), ("Las Palmas", 22),
+        ("Alavés", 16), ("Espanyol", 15), ("Valencia", 12), ("Valladolid", 12),
+    ]
+    seriea_teams = [
+        ("Flamengo", 70), ("Botafogo", 73), ("Palmeiras", 70), ("Fortaleza", 65),
+        ("Internacional", 65), ("São Paulo", 59), ("Corinthians", 56), ("Cruzeiro", 52),
+        ("Grêmio", 45), ("Vasco", 44), ("Bahia", 53), ("Fluminense", 46),
+        ("Atlético-MG", 47), ("Juventude", 45), ("RB Bragantino", 44), ("Athletico-PR", 42),
+        ("Criciúma", 38), ("Cuiabá", 30), ("Atlético-GO", 30),
+    ]
+
+    standings: List[Dict[str, Any]] = []
+    for league_name, rows in [
+        ("Premier League", pl_teams),
+        ("La Liga", laliga_teams),
+        ("Brasileirão Série A", seriea_teams),
+    ]:
+        for idx, (team, pts) in enumerate(rows, start=1):
+            j = 18 if league_name != "Brasileirão Série A" else 38
+            v = max(1, pts // 3)
+            e = pts % 3
+            d = max(0, j - v - e)
+            standings.append(
+                {
+                    "league": league_name,
+                    "pos": idx,
+                    "team": team,
+                    "j": j,
+                    "v": v,
+                    "e": e,
+                    "d": d,
+                    "sg": v - d + (pts // 6),
+                    "pts": pts,
+                    "forma": "VVDVE" if idx <= 5 else ("EVDVE" if idx <= 12 else "DDVDE"),
+                }
+            )
 
     players = [
         {"player": "Bukayo Saka", "team": "Arsenal", "league": "Premier League", "chutes": 58, "no_gol": 27, "gols": 11, "desempenho": 8.4},
@@ -160,8 +200,6 @@ async def _fetch_lineups_and_stats(
     client: httpx.AsyncClient,
     headers: Dict[str, str],
     fixture_id: int,
-    home_name: str,
-    away_name: str,
 ) -> Tuple[bool, set, float, float]:
     lineup_confirmed = False
     starters = set()
@@ -207,14 +245,14 @@ async def fetch_real_dataset(data_str: str) -> Tuple[List[Dict[str, Any]], List[
     standings: List[Dict[str, Any]] = []
     players: List[Dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with httpx.AsyncClient(timeout=25) as client:
         r_fix = await client.get(
             f"{API_BASE}/fixtures",
             headers=headers,
             params={"date": data_str, "timezone": "America/Belem"},
         )
         r_fix.raise_for_status()
-        raw_fixtures = r_fix.json().get("response", [])[:12]
+        raw_fixtures = r_fix.json().get("response", [])[:20]
 
         league_pairs = []
         seen_leagues = set()
@@ -227,7 +265,7 @@ async def fetch_real_dataset(data_str: str) -> Tuple[List[Dict[str, Any]], List[
             fix_id = fix.get("id")
             league_id = league.get("id")
             season = league.get("season") or 2026
-            if league_id and (league_id, season) not in seen_leagues and len(seen_leagues) < 4:
+            if league_id and (league_id, season) not in seen_leagues:
                 seen_leagues.add((league_id, season))
                 league_pairs.append((league_id, season, league.get("name", "Liga")))
 
@@ -245,7 +283,7 @@ async def fetch_real_dataset(data_str: str) -> Tuple[List[Dict[str, Any]], List[
 
             if fix_id and status not in FINISHED_STATUSES:
                 lineup_confirmed, starters, goals_1h_proj, corners_1h_proj = await _fetch_lineups_and_stats(
-                    client, headers, int(fix_id), home_name, away_name
+                    client, headers, int(fix_id)
                 )
 
             fixtures.append(
@@ -278,310 +316,22 @@ async def fetch_real_dataset(data_str: str) -> Tuple[List[Dict[str, Any]], List[
                 if r_st.status_code == 200:
                     groups = r_st.json().get("response", [])
                     if groups:
-                        table = (groups[0].get("league") or {}).get("standings", [[]])[0]
-                        for entry in table[:8]:
-                            all_st = entry.get("all", {})
-                            standings.append(
-                                {
-                                    "league": league_name,
-                                    "pos": entry.get("rank"),
-                                    "team": (entry.get("team") or {}).get("name", ""),
-                                    "j": all_st.get("played", 0),
-                                    "v": all_st.get("win", 0),
-                                    "e": all_st.get("draw", 0),
-                                    "d": all_st.get("lose", 0),
-                                    "sg": entry.get("goalsDiff", 0),
-                                    "pts": entry.get("points", 0),
-                                    "forma": entry.get("form") or "-",
-                                }
-                            )
+                        standings_groups = (groups[0].get("league") or {}).get("standings", [])
+                        for table in standings_groups:
+                            for entry in table:  # TODOS os times da liga (sem corte [:8])
+                                all_st = entry.get("all", {})
+                                standings.append(
+                                    {
+                                        "league": league_name,
+                                        "pos": entry.get("rank"),
+                                        "team": (entry.get("team") or {}).get("name", ""),
+                                        "j": all_st.get("played", 0),
+                                        "v": all_st.get("win", 0),
+                                        "e": all_st.get("draw", 0),
+                                        "d": all_st.get("lose", 0),
+                                        "sg": entry.get("goalsDiff", 0),
+                                        "pts": entry.get("points", 0),
+                                        "forma": entry.get("form") or "-",
+                                    }
+                                )
             except Exception:
-                pass
-
-            try:
-                r_pl = await client.get(
-                    f"{API_BASE}/players/topscorers",
-                    headers=headers,
-                    params={"league": league_id, "season": season},
-                )
-                if r_pl.status_code == 200:
-                    for row_p in r_pl.json().get("response", [])[:6]:
-                        p_info = row_p.get("player") or {}
-                        st0 = (row_p.get("statistics") or [{}])[0]
-                        shots = st0.get("shots") or {}
-                        goals_st = st0.get("goals") or {}
-                        team_nm = (st0.get("team") or {}).get("name", "")
-                        chutes = int(shots.get("total") or 0)
-                        no_gol = int(shots.get("on") or 0)
-                        gols = int(goals_st.get("total") or 0)
-                        rating_raw = st0.get("games", {}).get("rating")
-                        try:
-                            desempenho = round(float(rating_raw), 1)
-                        except (TypeError, ValueError):
-                            desempenho = round(min(9.5, 6.2 + gols * 0.15 + no_gol * 0.03), 1)
-
-                        players.append(
-                            {
-                                "player": p_info.get("name", "Jogador"),
-                                "team": team_nm,
-                                "league": league_name,
-                                "chutes": chutes,
-                                "no_gol": no_gol,
-                                "gols": gols,
-                                "desempenho": desempenho,
-                            }
-                        )
-            except Exception:
-                pass
-
-    return fixtures, standings, players
-
-
-async def get_cached_dataset(force: bool = False) -> Dict[str, Any]:
-    now = time.time()
-    data_hoje = hoje_belem()
-    async with _CACHE_LOCK:
-        stale = (now - _CACHE["ts"]) > CACHE_TTL_SECONDS or _CACHE["data_belem"] != data_hoje
-        if force or stale or not _CACHE["fixtures"]:
-            try:
-                if API_KEY:
-                    fx, st, pl = await fetch_real_dataset(data_hoje)
-                    src = "api-football"
-                else:
-                    fx, st, pl = mock_dataset(data_hoje)
-                    src = "mock-demo"
-                _CACHE.update(
-                    {
-                        "ts": now,
-                        "data_belem": data_hoje,
-                        "fixtures": fx,
-                        "standings": st,
-                        "players": pl,
-                        "source": src,
-                        "last_error": None,
-                    }
-                )
-            except Exception as exc:
-                if not _CACHE["fixtures"]:
-                    fx, st, pl = mock_dataset(data_hoje)
-                    _CACHE.update(
-                        {
-                            "ts": now,
-                            "data_belem": data_hoje,
-                            "fixtures": fx,
-                            "standings": st,
-                            "players": pl,
-                            "source": "mock-fallback",
-                            "last_error": str(exc),
-                        }
-                    )
-                else:
-                    _CACHE["last_error"] = str(exc)
-        return _CACHE
-
-
-@app.get("/api/painel")
-async def painel(
-    min_ev: float = Query(4.0, ge=0.0),
-    so_confirmados: bool = Query(True),
-    force: bool = Query(False),
-):
-    snap = await get_cached_dataset(force=force)
-    fixtures = snap["fixtures"]
-
-    ativos: List[Dict[str, Any]] = []
-    encerrados: List[Dict[str, Any]] = []
-    for g in fixtures:
-        st = (g.get("status") or "").upper()
-        item = {k: (list(v) if isinstance(v, set) else v) for k, v in g.items()}
-        if st in FINISHED_STATUSES:
-            encerrados.append(item)
-        else:
-            ativos.append(item)
-
-    palpites_1t: List[Dict[str, Any]] = []
-    props_jogadores: List[Dict[str, Any]] = []
-
-    for g in ativos:
-        jogo = f'{g["home"]} vs {g["away"]}'
-        liga = g["league"]
-        g_proj = float(g.get("goals_1h_proj") or 1.2)
-        c_proj = float(g.get("corners_1h_proj") or 4.5)
-
-        prob_g = poisson_over(g_proj, 0.5)
-        ev_g = calc_ev(prob_g, float(g.get("odd_over_1h_goals_05") or 1.5))
-        if ev_g >= min_ev:
-            palpites_1t.append(
-                {
-                    "jogo": jogo,
-                    "liga": liga,
-                    "mercado": "1º Tempo — Over 0.5 Gols",
-                    "proj": g_proj,
-                    "prob_pct": round(prob_g * 100, 1),
-                    "ev": ev_g,
-                }
-            )
-
-        prob_c = poisson_over(c_proj, 4.5)
-        ev_c = calc_ev(prob_c, float(g.get("odd_over_1h_corners_45") or 1.85))
-        if ev_c >= min_ev:
-            palpites_1t.append(
-                {
-                    "jogo": jogo,
-                    "liga": liga,
-                    "mercado": "1º Tempo — Over 4.5 Escanteios",
-                    "proj": c_proj,
-                    "prob_pct": round(prob_c * 100, 1),
-                    "ev": ev_c,
-                }
-            )
-
-        lineup_ok = bool(g.get("lineup_confirmed"))
-        starters = set(g.get("lineup_players") or [])
-        for prop in g.get("player_props") or []:
-            ev_p = calc_ev(float(prop.get("prob") or 0.5), float(prop.get("odd") or 1.7))
-            in_lineup = (prop.get("player") in starters) if starters else lineup_ok
-            if ev_p >= min_ev and (not so_confirmados or (lineup_ok and in_lineup)):
-                props_jogadores.append(
-                    {
-                        "jogo": jogo,
-                        "jogador": prop.get("player"),
-                        "time": prop.get("team"),
-                        "mercado": prop.get("market"),
-                        "ev": ev_p,
-                        "confirmado": lineup_ok and in_lineup,
-                    }
-                )
-
-    return {
-        "data_belem": snap["data_belem"],
-        "fonte": snap["source"],
-        "atualizado_em": datetime.now(TZ).strftime("%H:%M:%S"),
-        "ativos": ativos,
-        "encerrados": encerrados,
-        "palpites_1t": palpites_1t,
-        "props_jogadores": props_jogadores,
-        "standings": snap["standings"],
-        "players": snap["players"],
-    }
-
-
-@app.get("/", response_class=HTMLResponse)
-def ui_mobile():
-    return """
-<!doctype html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#0b1017" />
-  <title>Palpites Mobile — America/Belem</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1017; color: #e6edf3; margin: 0; padding: 14px; }
-    .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-    .pill { background: #152232; border: 1px solid #28405c; color: #9fd0ff; border-radius: 999px; padding: 4px 10px; font-size: 12px; }
-    .bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-    select, button { min-height: 44px; padding: 10px 12px; border-radius: 10px; border: 1px solid #2b3a4a; background: #131c27; color: #fff; font-size: 14px; }
-    button { background: #16a34a; border: none; font-weight: 700; cursor: pointer; }
-    .tabs { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 12px; padding-bottom: 4px; }
-    .tab { background: #121a24; border: 1px solid #223041; color: #b7c7d8; font-weight: 600; white-space: nowrap; }
-    .tab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
-    .card { background: #121a24; border: 1px solid #223041; border-radius: 12px; padding: 12px; margin-bottom: 10px; }
-    .muted { color: #9fb0c2; font-size: 13px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 7px 6px; border-bottom: 1px solid #202d3d; text-align: left; }
-    .hidden { display: none; }
-  </style>
-</head>
-<body>
-  <div class="top">
-    <strong id="topo">Rodada Belém</strong>
-    <span class="pill" id="meta">sync...</span>
-  </div>
-
-  <div class="bar">
-    <select id="minEv">
-      <option value="0">+EV: Todos</option>
-      <option value="4" selected>+EV: 4.0%+</option>
-      <option value="6">+EV: 6.0%+</option>
-    </select>
-    <select id="conf">
-      <option value="true" selected>Props: Só escalação confirmada</option>
-      <option value="false">Props: Incluir prováveis</option>
-    </select>
-    <button id="btnAtualizar" type="button">Atualizar</button>
-  </div>
-
-  <div class="tabs">
-    <button class="tab active" data-tab="sec-picks" type="button">Palpites 1ºT & Props</button>
-    <button class="tab" data-tab="sec-jogos" type="button">Ativos</button>
-    <button class="tab" data-tab="sec-ligas" type="button">Ligas</button>
-    <button class="tab" data-tab="sec-jogadores" type="button">Jogadores</button>
-    <button class="tab" data-tab="sec-encerrados" type="button">Relatórios</button>
-  </div>
-
-  <section id="sec-picks">
-    <h3>1º Tempo (Gols & Escanteios)</h3>
-    <div id="p1t"></div>
-    <h3>Jogadores (Portão Ativo)</h3>
-    <div id="props"></div>
-  </section>
-
-  <section id="sec-jogos" class="hidden"></section>
-  <section id="sec-ligas" class="hidden"></section>
-  <section id="sec-jogadores" class="hidden"></section>
-  <section id="sec-encerrados" class="hidden"></section>
-
-  <script>
-    const tabs = document.querySelectorAll(".tab");
-    tabs.forEach(t => t.addEventListener("click", () => {
-      tabs.forEach(x => x.classList.remove("active"));
-      t.classList.add("active");
-      document.querySelectorAll("section").forEach(s => s.classList.add("hidden"));
-      document.getElementById(t.dataset.tab).classList.remove("hidden");
-    }));
-
-    async function carregar(force = false) {
-      const ev = document.getElementById("minEv").value;
-      const conf = document.getElementById("conf").value;
-      const res = await fetch(`/api/painel?min_ev=${ev}&so_confirmados=${conf}&force=${force}`);
-      const d = await res.json();
-
-      document.getElementById("topo").textContent = `Belém ${d.data_belem} • Ativos ${d.ativos.length}`;
-      document.getElementById("meta").textContent = `${d.fonte} • ${d.atualizado_em}`;
-
-      document.getElementById("p1t").innerHTML = d.palpites_1t.map(p =>
-        `<div class="card"><b>${p.jogo}</b> <span class="muted">(${p.liga})</span><br>${p.mercado} • Proj <b>${p.proj}</b> (${p.prob_pct}%) • +EV <b>${p.ev}%</b></div>`
-      ).join("") || `<div class="muted">Sem palpites de 1º tempo no corte atual.</div>`;
-
-      document.getElementById("props").innerHTML = d.props_jogadores.map(p =>
-        `<div class="card"><b>${p.jogador}</b> (${p.time}) — ${p.mercado}<br><span class="muted">${p.jogo} • +EV ${p.ev}% • Escalação confirmada</span></div>`
-      ).join("") || `<div class="muted">Nenhum prop aprovado no portão atual.</div>`;
-
-      document.getElementById("sec-jogos").innerHTML = d.ativos.map(g =>
-        `<div class="card"><b>${g.home} ${g.score} ${g.away}</b> <span class="muted">[${g.status}]</span><br><span class="muted">${g.league} • ${g.kickoff} • 1ºT Gols ${g.goals_1h_proj} / Esc ${g.corners_1h_proj}</span></div>`
-      ).join("") || `<div class="muted">Nenhum jogo ativo/futuro.</div>`;
-
-      document.getElementById("sec-ligas").innerHTML = `<div class="card"><table><thead><tr><th>#</th><th>Time</th><th>Liga</th><th>J</th><th>SG</th><th>Pts</th></tr></thead><tbody>` +
-        d.standings.map(s => `<tr><td>${s.pos}</td><td>${s.team}</td><td class="muted">${s.league}</td><td>${s.j}</td><td>${s.sg}</td><td><b>${s.pts}</b></td></tr>`).join("") +
-        `</tbody></table></div>`;
-
-      document.getElementById("sec-jogadores").innerHTML = `<div class="card"><table><thead><tr><th>Jogador</th><th>Chutes</th><th>No Gol</th><th>Gols</th><th>Nota</th></tr></thead><tbody>` +
-        d.players.map(p => `<tr><td><b>${p.player}</b><br><span class="muted">${p.team}</span></td><td>${p.chutes}</td><td>${p.no_gol}</td><td>${p.gols}</td><td>${p.desempenho}</td></tr>`).join("") +
-        `</tbody></table></div>`;
-
-      document.getElementById("sec-encerrados").innerHTML = d.encerrados.map(g =>
-        `<div class="card"><b>${g.home} ${g.score} ${g.away}</b> <span class="muted">[${g.status}]</span><br><span class="muted">${g.league} • ${g.kickoff}</span></div>`
-      ).join("") || `<div class="muted">Nenhum jogo encerrado registrado.</div>`;
-    }
-
-    document.getElementById("btnAtualizar").addEventListener("click", () => carregar(true));
-    document.getElementById("minEv").addEventListener("change", () => carregar(false));
-    document.getElementById("conf").addEventListener("change", () => carregar(false));
-    carregar(false);
-    setInterval(() => carregar(false), 60000);
-  </script>
-</body>
-</html>
-"""
