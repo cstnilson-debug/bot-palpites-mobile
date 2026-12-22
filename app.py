@@ -676,6 +676,7 @@ def ui_mobile() -> str:
 
   <script>
     const escolhidos = new Map();
+    const palpitesPorId = new Map();
     let ultimoPainel = null;
 
     const tabs = document.querySelectorAll(".tab");
@@ -683,18 +684,23 @@ def ui_mobile() -> str:
       tabs.forEach(x => x.classList.remove("active"));
       t.classList.add("active");
       document.querySelectorAll("section").forEach(s => s.classList.add("hidden"));
-      document.getElementById(t.dataset.tab).classList.remove("hidden");
+      const alvo = document.getElementById(t.dataset.tab);
+      if (alvo) alvo.classList.remove("hidden");
     }));
 
     function esc(v) {
-      return String(v ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+      return String(v ?? "").replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
     }
 
-    function togglePick(item) {
-      if (escolhidos.has(item.id)) {
-        escolhidos.delete(item.id);
+    function togglePickById(id) {
+      const item = palpitesPorId.get(id);
+      if (!item) return;
+      if (escolhidos.has(id)) {
+        escolhidos.delete(id);
       } else {
-        escolhidos.set(item.id, item);
+        escolhidos.set(id, item);
       }
       renderCart();
       if (ultimoPainel) renderPicks(ultimoPainel);
@@ -711,32 +717,42 @@ def ui_mobile() -> str:
     }
 
     function renderPicks(d) {
-      document.getElementById("p1t").innerHTML = (d.palpites_1t || []).map(p => {
-        const sel = escolhidos.has(p.id);
-        const payload = encodeURIComponent(JSON.stringify({
+      palpitesPorId.clear();
+
+      const p1tHtml = (d.palpites_1t || []).map(p => {
+        palpitesPorId.set(p.id, {
           id: p.id, titulo: p.jogo, mercado: p.mercado, odd: p.odd, ev: p.ev
-        }));
+        });
+        const sel = escolhidos.has(p.id);
         return `<div class="card ${sel ? "picked" : ""}">
           <div class="row">
             <div><b>${esc(p.jogo)}</b> <span class="muted">(${esc(p.liga)})</span><br>${esc(p.mercado)} • Proj <b>${esc(p.proj)}</b> (${esc(p.prob_pct)}%) • Odd <b>${esc(p.odd)}</b> • +EV <b>${esc(p.ev)}%</b></div>
-            <button class="btn-pick ${sel ? "selected" : ""}" type="button" onclick="togglePick(JSON.parse(decodeURIComponent('${payload}')))">${sel ? "Escolhido" : "Escolher"}</button>
+            <button class="btn-pick ${sel ? "selected" : ""}" type="button" data-pick-id="${esc(p.id)}">${sel ? "Escolhido" : "Escolher"}</button>
           </div>
         </div>`;
-      }).join("") || `<div class="muted">Sem palpites de 1o tempo no corte atual.</div>`;
+      }).join("");
+      document.getElementById("p1t").innerHTML = p1tHtml || `<div class="muted">Sem palpites de 1o tempo no corte atual.</div>`;
 
-      document.getElementById("props").innerHTML = (d.props_jogadores || []).map(p => {
-        const sel = escolhidos.has(p.id);
-        const payload = encodeURIComponent(JSON.stringify({
+      const propsHtml = (d.props_jogadores || []).map(p => {
+        palpitesPorId.set(p.id, {
           id: p.id, titulo: `${p.jogador} (${p.time})`, mercado: p.mercado, odd: p.odd, ev: p.ev
-        }));
+        });
+        const sel = escolhidos.has(p.id);
         return `<div class="card ${sel ? "picked" : ""}">
           <div class="row">
             <div><b>${esc(p.jogador)}</b> (${esc(p.time)}) - ${esc(p.mercado)}<br><span class="muted">${esc(p.jogo)} • Odd ${esc(p.odd)} • +EV ${esc(p.ev)}% • Escalacao confirmada</span></div>
-            <button class="btn-pick ${sel ? "selected" : ""}" type="button" onclick="togglePick(JSON.parse(decodeURIComponent('${payload}')))">${sel ? "Escolhido" : "Escolher"}</button>
+            <button class="btn-pick ${sel ? "selected" : ""}" type="button" data-pick-id="${esc(p.id)}">${sel ? "Escolhido" : "Escolher"}</button>
           </div>
         </div>`;
-      }).join("") || `<div class="muted">Nenhum prop aprovado no portao atual.</div>`;
+      }).join("");
+      document.getElementById("props").innerHTML = propsHtml || `<div class="muted">Nenhum prop aprovado no portao atual.</div>`;
     }
+
+    document.getElementById("sec-picks").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-pick-id]");
+      if (!btn) return;
+      togglePickById(btn.getAttribute("data-pick-id"));
+    });
 
     function syncLeaguesSelect(ligas, ativa) {
       const sel = document.getElementById("ligaFiltro");
@@ -799,19 +815,46 @@ def ui_mobile() -> str:
       const btn = document.getElementById("btnAtualizarLigas");
       btn.textContent = "Atualizando...";
       try {
-        await fetch("/api/ligas/atualizar");
+        const r = await fetch("/api/ligas/atualizar");
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
         await carregar(true);
+      } catch (err) {
+        document.getElementById("meta").textContent = `erro ligas: ${err.message}`;
       } finally {
         btn.textContent = "Atualizar Ligas";
       }
+    }
+
+    async function copiarTexto(texto) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(texto);
+          return true;
+        } catch (_) {}
+      }
+      const ta = document.createElement("textarea");
+      ta.value = texto;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) {}
+      document.body.removeChild(ta);
+      return ok;
     }
 
     document.getElementById("btnCopiar").addEventListener("click", async () => {
       const arr = Array.from(escolhidos.values());
       if (!arr.length) return;
       const texto = arr.map(x => `${x.titulo} - ${x.mercado} (Odd ${Number(x.odd).toFixed(2)}, +EV ${x.ev}%)`).join("\n");
-      try { await navigator.clipboard.writeText(texto); } catch (_) {}
+      const ok = await copiarTexto(texto);
+      const btn = document.getElementById("btnCopiar");
+      const prev = btn.textContent;
+      btn.textContent = ok ? "Copiado!" : "Falhou";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
     });
+
     document.getElementById("btnLimpar").addEventListener("click", () => {
       escolhidos.clear();
       renderCart();
