@@ -3,6 +3,7 @@ import html
 import math
 import os
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict, List, Tuple
 from zoneinfo import ZoneInfo
@@ -13,20 +14,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 
 TZ = ZoneInfo("America/Belem")
-API_KEY = os.getenv("FOOTBALL_API_KEY", "").strip()
-API_BASE = "https://v3.football.api-sports.io"
-POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
-CACHE_TTL_SECONDS = max(25, min(POLL_SECONDS, 120))
+ESPN_SCOREBOARD_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+ESPN_WEB_BASE = "https://site.web.api.espn.com/apis/site/v2/sports/soccer"
+ESPN_LEAGUES = [
+    s.strip()
+    for s in os.getenv(
+        "ESPN_LEAGUES",
+        "bra.1,eng.1,esp.1,ita.1,ger.1,fra.1,uefa.champions,conmebol.libertadores",
+    ).split(",")
+    if s.strip()
+]
 
-FINISHED_STATUSES = {"FT", "AET", "PEN", "PST", "CANC", "ABD", "AWD", "WO"}
-
-app = FastAPI(title="Bot Palpites Mobile API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "30"))
+CACHE_TTL_SECONDS = max(15, min(POLL_SECONDS, 60))
+FINISHED_STATUSES = {"FT", "AET", "PEN", "PST", "CANC", "ABD", "AWD", "WO", "STATUS_FINAL"}
 
 _CACHE: Dict[str, Any] = {
     "ts": 0.0,
@@ -35,7 +36,7 @@ _CACHE: Dict[str, Any] = {
     "standings": [],
     "leagues": [],
     "players": [],
-    "source": "mock",
+    "source": "espn-init",
     "last_error": None,
 }
 _CACHE_LOCK = asyncio.Lock()
@@ -43,6 +44,10 @@ _CACHE_LOCK = asyncio.Lock()
 
 def hoje_belem() -> str:
     return datetime.now(TZ).strftime("%Y-%m-%d")
+
+
+def hoje_espn() -> str:
+    return datetime.now(TZ).strftime("%Y%m%d")
 
 
 def poisson_over(lam: float, threshold: float) -> float:
@@ -61,6 +66,34 @@ def calc_ev(prob: float, odd: float) -> float:
     return round((prob * odd - 1.0) * 100.0, 2)
 
 
+def _normalize_espn_status(state: str, short_detail: str) -> str:
+    st = (state or "").lower()
+    sd = (short_detail or "").upper()
+    if st == "post" or sd in {"FT", "AET", "PEN", "FINAL"}:
+        return "FT"
+    if st == "in":
+        if "HT" in sd or "HALF" in sd:
+            return "HT"
+        if "2" in sd:
+            return "2H"
+        return "1H"
+    return "NS"
+
+
+def _parse_stat_num(entries: List[Dict[str, Any]], names: Tuple[str, ...], default: float) -> float:
+    for row in entries:
+        nm = (row.get("name") or row.get("label") or row.get("abbreviation") or "").strip().lower()
+        if nm in names:
+            val = row.get("value")
+            if val is None:
+                return default
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return default
+    return default
+
+
 def mock_dataset(
     data_str: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -75,7 +108,7 @@ def mock_dataset(
             "away": "Chelsea",
             "score": "1 - 0",
             "lineup_confirmed": True,
-            "lineup_players": ["Bukayo Saka", "Martin Odegaard", "Cole Palmer"],
+            "lineup_players": ["Bukayo Saka", "Cole Palmer"],
             "goals_1h_proj": 1.68,
             "corners_1h_proj": 5.5,
             "odd_over_1h_goals_05": 1.48,
@@ -87,45 +120,13 @@ def mock_dataset(
                     "market": "Chutes no Gol 0.5+",
                     "prob": 0.69,
                     "odd": 1.66,
-                },
-                {
-                    "player": "Cole Palmer",
-                    "team": "Chelsea",
-                    "market": "Finalizacoes 2.5+",
-                    "prob": 0.61,
-                    "odd": 1.80,
-                },
+                }
             ],
         },
         {
             "id": 2002,
-            "league": "La Liga",
-            "kickoff": f"{data_str} 18:00",
-            "status": "NS",
-            "minute": None,
-            "home": "Real Madrid",
-            "away": "Sevilla",
-            "score": "vs",
-            "lineup_confirmed": False,
-            "lineup_players": [],
-            "goals_1h_proj": 1.74,
-            "corners_1h_proj": 5.9,
-            "odd_over_1h_goals_05": 1.44,
-            "odd_over_1h_corners_45": 1.78,
-            "player_props": [
-                {
-                    "player": "Vinicius Jr",
-                    "team": "Real Madrid",
-                    "market": "Finalizacoes 2.5+",
-                    "prob": 0.65,
-                    "odd": 1.75,
-                },
-            ],
-        },
-        {
-            "id": 2003,
             "league": "Brasileirao Serie A",
-            "kickoff": "2026-12-21 19:00",
+            "kickoff": f"{data_str} 19:00",
             "status": "FT",
             "minute": 90,
             "home": "Flamengo",
@@ -140,265 +141,145 @@ def mock_dataset(
             "player_props": [],
         },
     ]
-
-    pl_teams = [
-        ("Liverpool", 42), ("Arsenal", 39), ("Chelsea", 34), ("Manchester City", 33),
-        ("Nottingham Forest", 31), ("Newcastle", 29), ("Aston Villa", 28), ("Bournemouth", 28),
-        ("Fulham", 26), ("Brighton", 25), ("Brentford", 24), ("Tottenham", 23),
-        ("West Ham", 23), ("Crystal Palace", 17), ("Everton", 17), ("Manchester United", 22),
-        ("Ipswich", 12), ("Leicester", 14), ("Wolves", 12), ("Southampton", 6),
+    standings = [
+        {"league": "Premier League", "pos": 1, "team": "Liverpool", "j": 18, "v": 14, "e": 3, "d": 1, "sg": 25, "pts": 45},
+        {"league": "Premier League", "pos": 2, "team": "Arsenal", "j": 18, "v": 11, "e": 6, "d": 1, "sg": 18, "pts": 39},
+        {"league": "Brasileirao Serie A", "pos": 1, "team": "Botafogo", "j": 38, "v": 23, "e": 10, "d": 5, "sg": 30, "pts": 79},
     ]
-    laliga_teams = [
-        ("Barcelona", 42), ("Real Madrid", 41), ("Atletico Madrid", 41), ("Athletic Club", 33),
-        ("Villarreal", 30), ("Mallorca", 27), ("Real Sociedad", 25), ("Girona", 25),
-        ("Betis", 24), ("Osasuna", 25), ("Celta Vigo", 24), ("Sevilla", 28),
-        ("Rayo Vallecano", 22), ("Leganes", 18), ("Getafe", 16), ("Las Palmas", 22),
-        ("Alaves", 16), ("Espanyol", 15), ("Valencia", 12), ("Valladolid", 12),
-    ]
-    seriea_teams = [
-        ("Botafogo", 73), ("Flamengo", 70), ("Palmeiras", 70), ("Fortaleza", 65),
-        ("Internacional", 65), ("Sao Paulo", 59), ("Corinthians", 56), ("Bahia", 53),
-        ("Cruzeiro", 52), ("Atletico-MG", 47), ("Fluminense", 46), ("Gremio", 45),
-        ("Juventude", 45), ("Vasco", 44), ("RB Bragantino", 44), ("Athletico-PR", 42),
-        ("Criciuma", 38), ("Cuiaba", 30), ("Atletico-GO", 30), ("Vitoria", 47),
-    ]
-
-    standings: List[Dict[str, Any]] = []
-    for league_name, rows in [
-        ("Premier League", pl_teams),
-        ("La Liga", laliga_teams),
-        ("Brasileirao Serie A", seriea_teams),
-    ]:
-        ordenados = sorted(rows, key=lambda x: x[1], reverse=True)
-        for idx, (team, pts) in enumerate(ordenados, start=1):
-            j = 18 if league_name != "Brasileirao Serie A" else 38
-            v = max(1, pts // 3)
-            e = pts % 3
-            d = max(0, j - v - e)
-            standings.append(
-                {
-                    "league": league_name,
-                    "pos": idx,
-                    "team": team,
-                    "j": j,
-                    "v": v,
-                    "e": e,
-                    "d": d,
-                    "sg": v - d + (pts // 6),
-                    "pts": pts,
-                    "forma": "VVDVE" if idx <= 5 else ("EVDVE" if idx <= 12 else "DDVDE"),
-                }
-            )
-
     players = [
         {"player": "Bukayo Saka", "team": "Arsenal", "league": "Premier League", "chutes": 58, "no_gol": 27, "gols": 11, "desempenho": 8.4},
-        {"player": "Cole Palmer", "team": "Chelsea", "league": "Premier League", "chutes": 62, "no_gol": 29, "gols": 12, "desempenho": 8.5},
-        {"player": "Vinicius Jr", "team": "Real Madrid", "league": "La Liga", "chutes": 66, "no_gol": 31, "gols": 13, "desempenho": 8.6},
     ]
     return fixtures, standings, players
 
 
-def _extract_stat(stats_list: List[Dict[str, Any]], names: Tuple[str, ...], default: float = 0.0) -> float:
-    for item in stats_list:
-        t = (item.get("type") or "").strip().lower()
-        if t in names:
-            val = item.get("value")
-            if val is None:
-                return default
-            if isinstance(val, str) and val.endswith("%"):
-                try:
-                    return float(val[:-1])
-                except ValueError:
-                    return default
-            try:
-                return float(val)
-            except (TypeError, ValueError):
-                return default
-    return default
-
-
-async def _fetch_lineups_and_stats(
-    client: httpx.AsyncClient,
-    headers: Dict[str, str],
-    fixture_id: int,
-) -> Tuple[bool, List[str], float, float]:
-    lineup_confirmed = False
-    starters: List[str] = []
-    goals_1h_proj = 1.25
-    corners_1h_proj = 4.6
-
-    try:
-        r_lin = await client.get(f"{API_BASE}/fixtures/lineups", headers=headers, params={"fixture": fixture_id})
-        if r_lin.status_code == 200:
-            resp_lin = r_lin.json().get("response", [])
-            if len(resp_lin) >= 2:
-                lineup_confirmed = True
-                seen = set()
-                for team_block in resp_lin:
-                    for p in team_block.get("startXI", []):
-                        nm = ((p.get("player") or {}).get("name") or "").strip()
-                        if nm and nm not in seen:
-                            seen.add(nm)
-                            starters.append(nm)
-    except Exception:
-        pass
-
-    try:
-        r_st = await client.get(f"{API_BASE}/fixtures/statistics", headers=headers, params={"fixture": fixture_id})
-        if r_st.status_code == 200:
-            resp_st = r_st.json().get("response", [])
-            if len(resp_st) >= 2:
-                s_home = resp_st[0].get("statistics", [])
-                s_away = resp_st[1].get("statistics", [])
-                xg_h = _extract_stat(s_home, ("expected_goals", "xg"), 0.6)
-                xg_a = _extract_stat(s_away, ("expected_goals", "xg"), 0.55)
-                c_h = _extract_stat(s_home, ("corner kicks", "corners"), 2.4)
-                c_a = _extract_stat(s_away, ("corner kicks", "corners"), 2.2)
-                goals_1h_proj = round(max(0.6, (xg_h + xg_a) * 0.52), 2)
-                corners_1h_proj = round(max(2.5, (c_h + c_a) * 0.50), 1)
-    except Exception:
-        pass
-
-    return lineup_confirmed, starters, goals_1h_proj, corners_1h_proj
-
-
-async def fetch_real_dataset(
-    data_str: str,
+async def fetch_espn_dataset(
+    date_yyyymmdd: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    headers = {"x-apisports-key": API_KEY}
     fixtures: List[Dict[str, Any]] = []
     standings: List[Dict[str, Any]] = []
     players: List[Dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=25) as client:
-        r_fix = await client.get(
-            f"{API_BASE}/fixtures",
-            headers=headers,
-            params={"date": data_str, "timezone": "America/Belem"},
-        )
-        r_fix.raise_for_status()
-        raw_fixtures = r_fix.json().get("response", [])[:20]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Mobile; BotPalpitesMobile/1.0)",
+        "Accept": "application/json",
+    }
 
-        league_pairs = []
-        seen_leagues = set()
-
-        for row in raw_fixtures:
-            fix = row.get("fixture", {})
-            league = row.get("league", {})
-            teams = row.get("teams", {})
-            goals = row.get("goals", {})
-            fix_id = fix.get("id")
-            league_id = league.get("id")
-            season = league.get("season") or 2026
-            league_name = league.get("name", "Liga")
-
-            if league_id and (league_id, season) not in seen_leagues:
-                seen_leagues.add((league_id, season))
-                league_pairs.append((league_id, season, league_name))
-
-            status = (fix.get("status") or {}).get("short", "NS")
-            home_name = (teams.get("home") or {}).get("name", "Casa")
-            away_name = (teams.get("away") or {}).get("name", "Fora")
-            hg = goals.get("home")
-            ag = goals.get("away")
-            score = f"{hg} - {ag}" if hg is not None and ag is not None else "vs"
-
-            lineup_confirmed = False
-            starters: List[str] = []
-            goals_1h_proj = 1.25
-            corners_1h_proj = 4.6
-
-            if fix_id and status not in FINISHED_STATUSES:
-                lineup_confirmed, starters, goals_1h_proj, corners_1h_proj = await _fetch_lineups_and_stats(
-                    client, headers, int(fix_id)
-                )
-
-            fixtures.append(
-                {
-                    "id": fix_id,
-                    "league": league_name,
-                    "kickoff": (fix.get("date") or "")[:16].replace("T", " "),
-                    "status": status,
-                    "minute": (fix.get("status") or {}).get("elapsed"),
-                    "home": home_name,
-                    "away": away_name,
-                    "score": score,
-                    "lineup_confirmed": lineup_confirmed,
-                    "lineup_players": starters,
-                    "goals_1h_proj": goals_1h_proj,
-                    "corners_1h_proj": corners_1h_proj,
-                    "odd_over_1h_goals_05": 1.50,
-                    "odd_over_1h_corners_45": 1.85,
-                    "player_props": [],
-                }
-            )
-
-        for league_id, season, league_name in league_pairs:
+    async with httpx.AsyncClient(timeout=20, headers=headers) as client:
+        for slug in ESPN_LEAGUES:
+            league_label = slug
             try:
-                r_st = await client.get(
-                    f"{API_BASE}/standings",
-                    headers=headers,
-                    params={"league": league_id, "season": season},
+                r_sb = await client.get(
+                    f"{ESPN_SCOREBOARD_BASE}/{slug}/scoreboard",
+                    params={"dates": date_yyyymmdd},
                 )
+                if r_sb.status_code != 200:
+                    continue
+                payload = r_sb.json()
+                leagues_meta = payload.get("leagues") or []
+                if leagues_meta:
+                    league_label = (leagues_meta[0].get("name") or slug).strip()
+
+                for ev in payload.get("events") or []:
+                    ev_id = ev.get("id")
+                    comp = (ev.get("competitions") or [{}])[0]
+                    competitors = comp.get("competitors") or []
+                    home_c = next((c for c in competitors if c.get("homeAway") == "home"), {})
+                    away_c = next((c for c in competitors if c.get("homeAway") == "away"), {})
+
+                    home_name = ((home_c.get("team") or {}).get("displayName") or "Casa").strip()
+                    away_name = ((away_c.get("team") or {}).get("displayName") or "Fora").strip()
+                    h_score = home_c.get("score")
+                    a_score = away_c.get("score")
+
+                    status_obj = comp.get("status") or ev.get("status") or {}
+                    status_type = status_obj.get("type") or {}
+                    state = status_type.get("state") or "pre"
+                    short_detail = status_type.get("shortDetail") or ""
+                    status_norm = _normalize_espn_status(state, short_detail)
+                    clock = status_obj.get("clock")
+
+                    score_txt = (
+                        f"{h_score} - {a_score}"
+                        if state in {"in", "post"} and h_score is not None and a_score is not None
+                        else "vs"
+                    )
+
+                    kickoff_raw = (ev.get("date") or "")[:16].replace("T", " ")
+                    try:
+                        dt_utc = datetime.fromisoformat((ev.get("date") or "").replace("Z", "+00:00"))
+                        kickoff_raw = dt_utc.astimezone(TZ).strftime("%Y-%m-%d %H:%M")
+                    except Exception:
+                        pass
+
+                    home_stats = home_c.get("statistics") or []
+                    away_stats = away_c.get("statistics") or []
+                    xg_h = _parse_stat_num(home_stats, ("xg", "expectedgoals"), 0.65)
+                    xg_a = _parse_stat_num(away_stats, ("xg", "expectedgoals"), 0.60)
+                    goals_1h_proj = round(max(0.7, (xg_h + xg_a) * 0.55), 2)
+
+                    fixtures.append(
+                        {
+                            "id": f"espn-{slug}-{ev_id}",
+                            "league": league_label,
+                            "kickoff": kickoff_raw,
+                            "status": status_norm,
+                            "minute": int(clock) if isinstance(clock, (int, float)) else None,
+                            "home": home_name,
+                            "away": away_name,
+                            "score": score_txt,
+                            "lineup_confirmed": False,
+                            "lineup_players": [],
+                            "goals_1h_proj": goals_1h_proj,
+                            "corners_1h_proj": 4.8,
+                            "odd_over_1h_goals_05": 1.48,
+                            "odd_over_1h_corners_45": 1.85,
+                            "player_props": [],
+                        }
+                    )
+            except Exception:
+                continue
+
+            try:
+                r_st = await client.get(f"{ESPN_WEB_BASE}/{slug}/standings")
                 if r_st.status_code == 200:
-                    groups = r_st.json().get("response", [])
-                    if groups:
-                        standings_groups = (groups[0].get("league") or {}).get("standings", [])
-                        for table in standings_groups:
-                            for entry in table:
-                                all_st = entry.get("all", {})
-                                standings.append(
-                                    {
-                                        "league": league_name,
-                                        "pos": entry.get("rank"),
-                                        "team": (entry.get("team") or {}).get("name", ""),
-                                        "j": all_st.get("played", 0),
-                                        "v": all_st.get("win", 0),
-                                        "e": all_st.get("draw", 0),
-                                        "d": all_st.get("lose", 0),
-                                        "sg": entry.get("goalsDiff", 0),
-                                        "pts": entry.get("points", 0),
-                                        "forma": entry.get("form") or "-",
-                                    }
-                                )
+                    st_data = r_st.json()
+                    entries = (
+                        ((st_data.get("children") or [{}])[0].get("standings") or {}).get("entries")
+                        or (st_data.get("standings") or {}).get("entries")
+                        or []
+                    )
+                    for idx, item in enumerate(entries, start=1):
+                        team_name = ((item.get("team") or {}).get("displayName") or "").strip()
+                        stats_map = {
+                            (s.get("name") or "").lower(): s.get("value")
+                            for s in (item.get("stats") or [])
+                        }
+                        pts = int(stats_map.get("points") or 0)
+                        gp = int(stats_map.get("gamesplayed") or 0)
+                        wins = int(stats_map.get("wins") or 0)
+                        ties = int(stats_map.get("ties") or 0)
+                        losses = int(stats_map.get("losses") or 0)
+                        gd = int(stats_map.get("pointdifferential") or stats_map.get("goalsdifferential") or 0)
+                        rank = int(stats_map.get("rank") or idx)
+                        if team_name:
+                            standings.append(
+                                {
+                                    "league": league_label,
+                                    "pos": rank,
+                                    "team": team_name,
+                                    "j": gp,
+                                    "v": wins,
+                                    "e": ties,
+                                    "d": losses,
+                                    "sg": gd,
+                                    "pts": pts,
+                                }
+                            )
             except Exception:
-                pass
+                continue
 
-            try:
-                r_pl = await client.get(
-                    f"{API_BASE}/players/topscorers",
-                    headers=headers,
-                    params={"league": league_id, "season": season},
-                )
-                if r_pl.status_code == 200:
-                    for row_p in r_pl.json().get("response", [])[:10]:
-                        p_info = row_p.get("player") or {}
-                        st0 = (row_p.get("statistics") or [{}])[0]
-                        shots = st0.get("shots") or {}
-                        goals_st = st0.get("goals") or {}
-                        team_nm = (st0.get("team") or {}).get("name", "")
-                        chutes = int(shots.get("total") or 0)
-                        no_gol = int(shots.get("on") or 0)
-                        gols = int(goals_st.get("total") or 0)
-                        rating_raw = (st0.get("games") or {}).get("rating")
-                        try:
-                            desempenho = round(float(rating_raw), 1)
-                        except (TypeError, ValueError):
-                            desempenho = round(min(9.5, 6.2 + gols * 0.15 + no_gol * 0.03), 1)
-
-                        players.append(
-                            {
-                                "player": p_info.get("name", "Jogador"),
-                                "team": team_nm,
-                                "league": league_name,
-                                "chutes": chutes,
-                                "no_gol": no_gol,
-                                "gols": gols,
-                                "desempenho": desempenho,
-                            }
-                        )
-            except Exception:
-                pass
+    if not fixtures and not standings:
+        raise RuntimeError("ESPN nao retornou eventos nem classificacao para a data")
 
     return fixtures, standings, players
 
@@ -406,16 +287,12 @@ async def fetch_real_dataset(
 async def get_cached_dataset(force: bool = False) -> Dict[str, Any]:
     now = time.time()
     data_hoje = hoje_belem()
+    espn_date = hoje_espn()
     async with _CACHE_LOCK:
         stale = (now - _CACHE["ts"]) > CACHE_TTL_SECONDS or _CACHE["data_belem"] != data_hoje
         if force or stale or not _CACHE["fixtures"]:
             try:
-                if API_KEY:
-                    fx, st, pl = await fetch_real_dataset(data_hoje)
-                    src = "api-football"
-                else:
-                    fx, st, pl = mock_dataset(data_hoje)
-                    src = "mock-demo"
+                fx, st, pl = await fetch_espn_dataset(espn_date)
                 leagues_set = sorted(
                     {g["league"] for g in fx if g.get("league")}
                     | {s["league"] for s in st if s.get("league")}
@@ -428,7 +305,7 @@ async def get_cached_dataset(force: bool = False) -> Dict[str, Any]:
                         "standings": st,
                         "leagues": leagues_set,
                         "players": pl,
-                        "source": src,
+                        "source": "espn-live",
                         "last_error": None,
                     }
                 )
@@ -447,13 +324,49 @@ async def get_cached_dataset(force: bool = False) -> Dict[str, Any]:
                             "standings": st,
                             "leagues": leagues_set,
                             "players": pl,
-                            "source": "mock-fallback",
+                            "source": "espn-fallback-mock",
                             "last_error": str(exc),
                         }
                     )
                 else:
                     _CACHE["last_error"] = str(exc)
         return _CACHE
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    stop_event = asyncio.Event()
+
+    async def _poller():
+        while not stop_event.is_set():
+            try:
+                await get_cached_dataset(force=True)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=CACHE_TTL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+
+    task = asyncio.create_task(_poller())
+    try:
+        yield
+    finally:
+        stop_event.set()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="Bot Palpites Mobile API (ESPN)", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.head("/")
@@ -463,7 +376,14 @@ async def head_root() -> Response:
 
 @app.get("/health")
 async def health() -> Dict[str, Any]:
-    return {"ok": True, "tz": "America/Belem", "date": hoje_belem()}
+    return {
+        "ok": True,
+        "source": _CACHE.get("source"),
+        "tz": "America/Belem",
+        "date": hoje_belem(),
+        "poll_seconds": CACHE_TTL_SECONDS,
+        "last_error": _CACHE.get("last_error"),
+    }
 
 
 @app.post("/api/ligas/atualizar")
@@ -487,20 +407,18 @@ async def painel(
     force: bool = Query(False),
 ) -> Dict[str, Any]:
     snap = await get_cached_dataset(force=force)
-    fixtures = snap["fixtures"]
     liga_filtro = (liga or "TODAS").strip()
 
     ativos: List[Dict[str, Any]] = []
     encerrados: List[Dict[str, Any]] = []
-    for g in fixtures:
+    for g in snap["fixtures"]:
         if liga_filtro != "TODAS" and g.get("league") != liga_filtro:
             continue
         st = (g.get("status") or "").upper()
-        item = {k: (list(v) if isinstance(v, set) else v) for k, v in g.items()}
         if st in FINISHED_STATUSES:
-            encerrados.append(item)
+            encerrados.append(g)
         else:
-            ativos.append(item)
+            ativos.append(g)
 
     palpites_1t: List[Dict[str, Any]] = []
     props_jogadores: List[Dict[str, Any]] = []
@@ -577,6 +495,7 @@ async def painel(
         "data_belem": html.escape(snap["data_belem"]),
         "fonte": snap["source"],
         "atualizado_em": datetime.now(TZ).strftime("%H:%M:%S"),
+        "poll_seconds": CACHE_TTL_SECONDS,
         "ligas": snap["leagues"],
         "liga_ativa": liga_filtro,
         "ativos": ativos,
@@ -596,7 +515,7 @@ def ui_mobile() -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#0b1017" />
-  <title>Palpites Mobile - America/Belem</title>
+  <title>Palpites Mobile - ESPN</title>
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b1017; color: #e6edf3; margin: 0; padding: 14px; }
@@ -681,6 +600,8 @@ def ui_mobile() -> str:
       const escolhidos = new Map();
       const palpitesPorId = new Map();
       let ultimoPainel = null;
+      let autoMs = 30000;
+      let timerId = null;
 
       function setStatus(txt, isErr) {
         const el = document.getElementById("statusMsg");
@@ -714,7 +635,6 @@ def ui_mobile() -> str:
 
       function renderPicks(d) {
         palpitesPorId.clear();
-
         const p1t = d.palpites_1t || [];
         document.getElementById("p1t").innerHTML = p1t.length
           ? p1t.map(function (p) {
@@ -732,17 +652,11 @@ def ui_mobile() -> str:
         const props = d.props_jogadores || [];
         document.getElementById("props").innerHTML = props.length
           ? props.map(function (p) {
-              palpitesPorId.set(p.id, {
-                id: p.id,
-                titulo: p.jogador + " (" + p.time + ")",
-                mercado: p.mercado,
-                odd: p.odd,
-                ev: p.ev
-              });
+              palpitesPorId.set(p.id, { id: p.id, titulo: p.jogador + " (" + p.time + ")", mercado: p.mercado, odd: p.odd, ev: p.ev });
               const sel = escolhidos.has(p.id);
               return '<div class="card ' + (sel ? "picked" : "") + '"><div class="row">' +
                 "<div><b>" + esc(p.jogador) + "</b> (" + esc(p.time) + ") - " + esc(p.mercado) + "<br>" +
-                '<span class="muted">' + esc(p.jogo) + " • Odd " + esc(p.odd) + " • +EV " + esc(p.ev) + "% • Escalacao confirmada</span></div>" +
+                '<span class="muted">' + esc(p.jogo) + " • Odd " + esc(p.odd) + " • +EV " + esc(p.ev) + "%</span></div>" +
                 '<button class="btn-pick ' + (sel ? "selected" : "") + '" type="button" data-pick-id="' + esc(p.id) + '">' +
                 (sel ? "Escolhido" : "Escolher") + "</button></div></div>";
             }).join("")
@@ -763,13 +677,14 @@ def ui_mobile() -> str:
         const ev = document.getElementById("minEv").value;
         const conf = document.getElementById("conf").value;
         const liga = encodeURIComponent(document.getElementById("ligaFiltro").value || "TODAS");
-        setStatus("Carregando painel...", false);
+        setStatus("Sincronizando ESPN...", false);
         try {
           const url = "/api/painel?min_ev=" + ev + "&so_confirmados=" + conf + "&liga=" + liga + "&force=" + Boolean(force);
           const res = await fetch(url, { cache: "no-store" });
           if (!res.ok) throw new Error("HTTP " + res.status);
           const d = await res.json();
           ultimoPainel = d;
+          if (d.poll_seconds) autoMs = Math.max(30000, Number(d.poll_seconds) * 1000);
 
           syncLeaguesSelect(d.ligas, d.liga_ativa);
           document.getElementById("topo").textContent = "Belem " + d.data_belem + " • Ativos " + (d.ativos || []).length;
@@ -782,7 +697,7 @@ def ui_mobile() -> str:
             return '<div class="card"><b>' + esc(g.home) + " " + esc(g.score) + " " + esc(g.away) +
               '</b> <span class="muted">[' + esc(g.status) + ']</span><br><span class="muted">' +
               esc(g.league) + " • " + esc(g.kickoff) + "</span></div>";
-          }).join("") || '<div class="muted">Nenhum jogo ativo/futuro.</div>';
+          }).join("") || '<div class="muted">Nenhum jogo ativo/futuro no ESPN para hoje.</div>';
 
           const porLiga = {};
           (d.standings || []).forEach(function (s) {
@@ -816,7 +731,7 @@ def ui_mobile() -> str:
               esc(g.league) + " • " + esc(g.kickoff) + "</span></div>";
           }).join("") || '<div class="muted">Nenhum jogo encerrado registrado.</div>';
 
-          setStatus("Atualizado as " + d.atualizado_em + ".", false);
+          setStatus("ESPN atualizado as " + d.atualizado_em + " (auto " + Math.round(autoMs / 1000) + "s).", false);
         } catch (err) {
           document.getElementById("meta").textContent = "erro";
           setStatus("Falha ao carregar: " + err.message, true);
@@ -825,10 +740,7 @@ def ui_mobile() -> str:
 
       async function copiarTexto(texto) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          try {
-            await navigator.clipboard.writeText(texto);
-            return true;
-          } catch (_) {}
+          try { await navigator.clipboard.writeText(texto); return true; } catch (_) {}
         }
         const ta = document.createElement("textarea");
         ta.value = texto;
@@ -841,6 +753,17 @@ def ui_mobile() -> str:
         try { ok = document.execCommand("copy"); } catch (_) {}
         document.body.removeChild(ta);
         return ok;
+      }
+
+      function pararAutoSync() {
+        if (timerId !== null) { clearInterval(timerId); timerId = null; }
+      }
+
+      function iniciarAutoSync() {
+        pararAutoSync();
+        timerId = setInterval(function () {
+          if (!document.hidden) carregar(false);
+        }, autoMs);
       }
 
       document.addEventListener("DOMContentLoaded", function () {
@@ -861,26 +784,18 @@ def ui_mobile() -> str:
           const id = btn.getAttribute("data-pick-id");
           const item = palpitesPorId.get(id);
           if (!item) return;
-          if (escolhidos.has(id)) {
-            escolhidos.delete(id);
-            setStatus("Removido: " + item.titulo, false);
-          } else {
-            escolhidos.set(id, item);
-            setStatus("Adicionado: " + item.titulo, false);
-          }
+          if (escolhidos.has(id)) { escolhidos.delete(id); setStatus("Removido: " + item.titulo, false); }
+          else { escolhidos.set(id, item); setStatus("Adicionado: " + item.titulo, false); }
           renderCart();
           if (ultimoPainel) renderPicks(ultimoPainel);
         });
 
-        document.getElementById("btnAtualizar").addEventListener("click", function () {
-          carregar(true);
-        });
+        document.getElementById("btnAtualizar").addEventListener("click", function () { carregar(true); });
 
         document.getElementById("btnAtualizarLigas").addEventListener("click", async function () {
           const btn = document.getElementById("btnAtualizarLigas");
           btn.disabled = true;
           btn.textContent = "Atualizando...";
-          setStatus("Atualizando ligas no servidor...", false);
           try {
             const r = await fetch("/api/ligas/atualizar", { cache: "no-store" });
             if (!r.ok) throw new Error("HTTP " + r.status);
@@ -902,10 +817,7 @@ def ui_mobile() -> str:
 
         document.getElementById("btnCopiar").addEventListener("click", async function () {
           const arr = Array.from(escolhidos.values());
-          if (!arr.length) {
-            setStatus("Escolha ao menos 1 palpite antes de copiar.", true);
-            return;
-          }
+          if (!arr.length) { setStatus("Escolha ao menos 1 palpite antes de copiar.", true); return; }
           const txt = arr.map(function (x) {
             return x.titulo + " - " + x.mercado + " (Odd " + Number(x.odd).toFixed(2) + ", +EV " + x.ev + "%)";
           }).join("\n");
@@ -917,8 +829,17 @@ def ui_mobile() -> str:
         document.getElementById("minEv").addEventListener("change", function () { carregar(false); });
         document.getElementById("conf").addEventListener("change", function () { carregar(false); });
 
-        carregar(false);
-        setInterval(function () { carregar(false); }, 60000);
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) {
+            pararAutoSync();
+          } else {
+            carregar(true);
+            iniciarAutoSync();
+          }
+        });
+
+        carregar(true);
+        iniciarAutoSync();
       });
     })();
   </script>
