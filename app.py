@@ -16,6 +16,18 @@ from fastapi.responses import HTMLResponse, Response
 TZ = ZoneInfo("America/Belem")
 ESPN_SCOREBOARD_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
 ESPN_WEB_BASE = "https://site.web.api.espn.com/apis/site/v2/sports/soccer"
+
+ESPN_LEAGUE_NAMES = {
+    "bra.1": "Brasileirao Serie A",
+    "eng.1": "Premier League",
+    "esp.1": "La Liga",
+    "ita.1": "Serie A",
+    "ger.1": "Bundesliga",
+    "fra.1": "Ligue 1",
+    "uefa.champions": "UEFA Champions League",
+    "conmebol.libertadores": "CONMEBOL Libertadores",
+}
+
 ESPN_LEAGUES = [
     s.strip()
     for s in os.getenv(
@@ -94,6 +106,16 @@ def _parse_stat_num(entries: List[Dict[str, Any]], names: Tuple[str, ...], defau
     return default
 
 
+def _extract_espn_entries(st_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for child in st_data.get("children") or []:
+        st_block = child.get("standings") or {}
+        entries.extend(st_block.get("entries") or [])
+    if not entries:
+        entries.extend((st_data.get("standings") or {}).get("entries") or [])
+    return entries
+
+
 def mock_dataset(
     data_str: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -158,6 +180,7 @@ async def fetch_espn_dataset(
     fixtures: List[Dict[str, Any]] = []
     standings: List[Dict[str, Any]] = []
     players: List[Dict[str, Any]] = []
+    discovered_leagues: List[str] = []
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Mobile; BotPalpitesMobile/1.0)",
@@ -165,89 +188,86 @@ async def fetch_espn_dataset(
     }
 
     async with httpx.AsyncClient(timeout=20, headers=headers) as client:
-        for slug in ESPN_LEAGUES:
-            league_label = slug
+        async def _load_slug(slug: str) -> None:
+            league_label = ESPN_LEAGUE_NAMES.get(slug, slug)
+            discovered_leagues.append(league_label)
+
             try:
                 r_sb = await client.get(
                     f"{ESPN_SCOREBOARD_BASE}/{slug}/scoreboard",
                     params={"dates": date_yyyymmdd},
                 )
-                if r_sb.status_code != 200:
-                    continue
-                payload = r_sb.json()
-                leagues_meta = payload.get("leagues") or []
-                if leagues_meta:
-                    league_label = (leagues_meta[0].get("name") or slug).strip()
+                if r_sb.status_code == 200:
+                    payload = r_sb.json()
+                    leagues_meta = payload.get("leagues") or []
+                    if leagues_meta:
+                        league_label = (leagues_meta[0].get("name") or league_label).strip()
+                        discovered_leagues.append(league_label)
 
-                for ev in payload.get("events") or []:
-                    ev_id = ev.get("id")
-                    comp = (ev.get("competitions") or [{}])[0]
-                    competitors = comp.get("competitors") or []
-                    home_c = next((c for c in competitors if c.get("homeAway") == "home"), {})
-                    away_c = next((c for c in competitors if c.get("homeAway") == "away"), {})
+                    for ev in payload.get("events") or []:
+                        ev_id = ev.get("id")
+                        comp = (ev.get("competitions") or [{}])[0]
+                        competitors = comp.get("competitors") or []
+                        home_c = next((c for c in competitors if c.get("homeAway") == "home"), {})
+                        away_c = next((c for c in competitors if c.get("homeAway") == "away"), {})
 
-                    home_name = ((home_c.get("team") or {}).get("displayName") or "Casa").strip()
-                    away_name = ((away_c.get("team") or {}).get("displayName") or "Fora").strip()
-                    h_score = home_c.get("score")
-                    a_score = away_c.get("score")
+                        home_name = ((home_c.get("team") or {}).get("displayName") or "Casa").strip()
+                        away_name = ((away_c.get("team") or {}).get("displayName") or "Fora").strip()
+                        h_score = home_c.get("score")
+                        a_score = away_c.get("score")
 
-                    status_obj = comp.get("status") or ev.get("status") or {}
-                    status_type = status_obj.get("type") or {}
-                    state = status_type.get("state") or "pre"
-                    short_detail = status_type.get("shortDetail") or ""
-                    status_norm = _normalize_espn_status(state, short_detail)
-                    clock = status_obj.get("clock")
+                        status_obj = comp.get("status") or ev.get("status") or {}
+                        status_type = status_obj.get("type") or {}
+                        state = status_type.get("state") or "pre"
+                        short_detail = status_type.get("shortDetail") or ""
+                        status_norm = _normalize_espn_status(state, short_detail)
+                        clock = status_obj.get("clock")
 
-                    score_txt = (
-                        f"{h_score} - {a_score}"
-                        if state in {"in", "post"} and h_score is not None and a_score is not None
-                        else "vs"
-                    )
+                        score_txt = (
+                            f"{h_score} - {a_score}"
+                            if state in {"in", "post"} and h_score is not None and a_score is not None
+                            else "vs"
+                        )
 
-                    kickoff_raw = (ev.get("date") or "")[:16].replace("T", " ")
-                    try:
-                        dt_utc = datetime.fromisoformat((ev.get("date") or "").replace("Z", "+00:00"))
-                        kickoff_raw = dt_utc.astimezone(TZ).strftime("%Y-%m-%d %H:%M")
-                    except Exception:
-                        pass
+                        kickoff_raw = (ev.get("date") or "")[:16].replace("T", " ")
+                        try:
+                            dt_utc = datetime.fromisoformat((ev.get("date") or "").replace("Z", "+00:00"))
+                            kickoff_raw = dt_utc.astimezone(TZ).strftime("%Y-%m-%d %H:%M")
+                        except Exception:
+                            pass
 
-                    home_stats = home_c.get("statistics") or []
-                    away_stats = away_c.get("statistics") or []
-                    xg_h = _parse_stat_num(home_stats, ("xg", "expectedgoals"), 0.65)
-                    xg_a = _parse_stat_num(away_stats, ("xg", "expectedgoals"), 0.60)
-                    goals_1h_proj = round(max(0.7, (xg_h + xg_a) * 0.55), 2)
+                        home_stats = home_c.get("statistics") or []
+                        away_stats = away_c.get("statistics") or []
+                        xg_h = _parse_stat_num(home_stats, ("xg", "expectedgoals"), 0.65)
+                        xg_a = _parse_stat_num(away_stats, ("xg", "expectedgoals"), 0.60)
+                        goals_1h_proj = round(max(0.7, (xg_h + xg_a) * 0.55), 2)
 
-                    fixtures.append(
-                        {
-                            "id": f"espn-{slug}-{ev_id}",
-                            "league": league_label,
-                            "kickoff": kickoff_raw,
-                            "status": status_norm,
-                            "minute": int(clock) if isinstance(clock, (int, float)) else None,
-                            "home": home_name,
-                            "away": away_name,
-                            "score": score_txt,
-                            "lineup_confirmed": False,
-                            "lineup_players": [],
-                            "goals_1h_proj": goals_1h_proj,
-                            "corners_1h_proj": 4.8,
-                            "odd_over_1h_goals_05": 1.48,
-                            "odd_over_1h_corners_45": 1.85,
-                            "player_props": [],
-                        }
-                    )
+                        fixtures.append(
+                            {
+                                "id": f"espn-{slug}-{ev_id}",
+                                "league": league_label,
+                                "kickoff": kickoff_raw,
+                                "status": status_norm,
+                                "minute": int(clock) if isinstance(clock, (int, float)) else None,
+                                "home": home_name,
+                                "away": away_name,
+                                "score": score_txt,
+                                "lineup_confirmed": False,
+                                "lineup_players": [],
+                                "goals_1h_proj": goals_1h_proj,
+                                "corners_1h_proj": 4.8,
+                                "odd_over_1h_goals_05": 1.48,
+                                "odd_over_1h_corners_45": 1.85,
+                                "player_props": [],
+                            }
+                        )
             except Exception:
-                continue
+                pass
 
             try:
                 r_st = await client.get(f"{ESPN_WEB_BASE}/{slug}/standings")
                 if r_st.status_code == 200:
-                    st_data = r_st.json()
-                    entries = (
-                        ((st_data.get("children") or [{}])[0].get("standings") or {}).get("entries")
-                        or (st_data.get("standings") or {}).get("entries")
-                        or []
-                    )
+                    entries = _extract_espn_entries(r_st.json())
                     for idx, item in enumerate(entries, start=1):
                         team_name = ((item.get("team") or {}).get("displayName") or "").strip()
                         stats_map = {
@@ -276,11 +296,14 @@ async def fetch_espn_dataset(
                                 }
                             )
             except Exception:
-                continue
+                pass
+
+        await asyncio.gather(*(_load_slug(slug) for slug in ESPN_LEAGUES))
 
     if not fixtures and not standings:
         raise RuntimeError("ESPN nao retornou eventos nem classificacao para a data")
 
+    _CACHE["extra_leagues"] = sorted(set(discovered_leagues))
     return fixtures, standings, players
 
 
@@ -293,9 +316,11 @@ async def get_cached_dataset(force: bool = False) -> Dict[str, Any]:
         if force or stale or not _CACHE["fixtures"]:
             try:
                 fx, st, pl = await fetch_espn_dataset(espn_date)
+                extra = set(_CACHE.get("extra_leagues") or [])
                 leagues_set = sorted(
                     {g["league"] for g in fx if g.get("league")}
                     | {s["league"] for s in st if s.get("league")}
+                    | extra
                 )
                 _CACHE.update(
                     {
@@ -382,6 +407,7 @@ async def health() -> Dict[str, Any]:
         "tz": "America/Belem",
         "date": hoje_belem(),
         "poll_seconds": CACHE_TTL_SECONDS,
+        "leagues_count": len(_CACHE.get("leagues") or []),
         "last_error": _CACHE.get("last_error"),
     }
 
